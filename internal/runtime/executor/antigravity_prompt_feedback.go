@@ -5,7 +5,6 @@ import (
 	"net/http"
 	"strings"
 
-	"github.com/tidwall/gjson"
 )
 
 const antigravityPromptFeedbackMessageLimit = 2048
@@ -15,24 +14,28 @@ const antigravityPromptFeedbackMessageLimit = 2048
 // candidate for these requests, which otherwise looks like a successful empty
 // response to downstream clients.
 func antigravityPromptFeedbackError(payload []byte) (statusErr, bool) {
-	if len(payload) == 0 || !gjson.ValidBytes(payload) {
+	if len(payload) == 0 {
+		return statusErr{}, false
+	}
+	var raw map[string]any
+	if err := json.Unmarshal(payload, &raw); err != nil {
+		return statusErr{}, false
+	}
+	if wrapped, ok := raw["response"].(map[string]any); ok {
+		raw = wrapped
+	}
+	if candidates, ok := raw["candidates"].([]any); ok && len(candidates) > 0 {
 		return statusErr{}, false
 	}
 
-	response := gjson.ParseBytes(payload)
-	if wrapped := response.Get("response"); wrapped.Exists() {
-		response = wrapped
-	}
-	if candidates := response.Get("candidates"); candidates.IsArray() && len(candidates.Array()) > 0 {
-		return statusErr{}, false
-	}
-
-	feedback := response.Get("promptFeedback")
-	reason := strings.TrimSpace(feedback.Get("blockReason").String())
+	feedback, _ := raw["promptFeedback"].(map[string]any)
+	reason, _ := feedback["blockReason"].(string)
+	reason = strings.TrimSpace(reason)
 	if reason == "" {
 		return statusErr{}, false
 	}
-	message := strings.TrimSpace(feedback.Get("blockReasonMessage").String())
+	message, _ := feedback["blockReasonMessage"].(string)
+	message = strings.TrimSpace(message)
 	if message == "" {
 		message = "The upstream provider rejected the prompt. Review the text and attached media, then try again."
 	}
