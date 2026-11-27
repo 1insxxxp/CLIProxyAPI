@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/MoeForge/moego/ojson"
 	"github.com/gin-gonic/gin"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/cache"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
@@ -22,7 +23,6 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/usage"
 	sdkconfig "github.com/router-for-me/CLIProxyAPI/v8/sdk/config"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginapi"
-	"github.com/tidwall/sjson"
 )
 
 const issue6332ReviewModel = "gemini-3.7-flash"
@@ -214,8 +214,10 @@ func testIssue6332LifecycleNextTurn(t *testing.T, split bool) {
 	}
 	manager.SetRoundTripperProvider(rt)
 	body := issue6332ReviewBody(t)
-	second, _ := sjson.SetBytes(body, "input.-1", map[string]any{"type": "function_call", "call_id": "native-call", "name": "lookup", "arguments": `{"key":"value"}`})
-	second, _ = sjson.SetBytes(second, "input.-1", map[string]any{"type": "function_call_output", "call_id": "native-call", "output": "found"})
+	secondDoc := ojson.NewDoc(body)
+	_ = secondDoc.Set("input.-1", map[string]any{"type": "function_call", "call_id": "native-call", "name": "lookup", "arguments": `{"key":"value"}`})
+	_ = secondDoc.Set("input.-1", map[string]any{"type": "function_call_output", "call_id": "native-call", "output": "found"})
+	second := secondDoc.Bytes()
 	host := &issue6332CallbackHost{base: base, body: second, result: make(chan error, 1)}
 	base.SetPluginHost(host)
 	capture := &issue6332Capture{records: make(chan usage.Record, 4), authID: t.Name()}
@@ -248,6 +250,40 @@ func testIssue6332LifecycleNextTurn(t *testing.T, split bool) {
 }
 
 func TestIssue6332Review7PartialEOFDoesNotCommitReplay(t *testing.T) {
+	t.Cleanup(cache.ClearAntigravityReasoningReplayCache)
+	cache.ClearAntigravityReasoningReplayCache()
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = io.WriteString(w, strings.Replace(issue6332ToolFrame(), `,"finishReason":"STOP"`, "", 1))
+		if flusher, ok := w.(http.Flusher); ok {
+			flusher.Flush()
+		}
+		if hijacker, ok := w.(http.Hijacker); ok {
+			if conn, _, errHijack := hijacker.Hijack(); errHijack == nil {
+				_ = conn.Close()
+			}
+		}
+	}))
+	defer server.Close()
+	base, _ := issue6332ReviewBase(t, server.URL)
+	router := gin.New()
+	router.POST("/v1/responses", NewOpenAIResponsesAPIHandler(base).Responses)
+	writer := httptest.NewRecorder()
+	router.ServeHTTP(writer, httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(string(issue6332ReviewBody(t)))))
+	if strings.Contains(writer.Body.String(), "response.completed") {
+		t.Fatalf("truncated upstream stream must not emit synthetic completion: %s", writer.Body.String())
+	}
+	items, ok := cache.GetAntigravityReasoningReplayItems(issue6332ReviewModel, "responses:"+t.Name())
+	if ok || len(items) != 0 {
+		t.Fatal("truncated upstream stream without finishReason committed replay items")
+	}
+}
+
+func TestIssue6332Review7CleanEOFNoFinishReasonCommitsReplay(t *testing.T) {
+	t.Cleanup(cache.ClearAntigravityReasoningReplayCache)
+	cache.ClearAntigravityReasoningReplayCache()
+
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/event-stream")
 		_, _ = io.WriteString(w, strings.Replace(issue6332ToolFrame(), `,"finishReason":"STOP"`, "", 1))
@@ -262,7 +298,7 @@ func TestIssue6332Review7PartialEOFDoesNotCommitReplay(t *testing.T) {
 		t.Fatalf("expected synthetic EOF completion: %s", writer.Body.String())
 	}
 	items, ok := cache.GetAntigravityReasoningReplayItems(issue6332ReviewModel, "responses:"+t.Name())
-	if ok || len(items) != 0 {
-		t.Fatal("synthetic completion committed partial upstream output without finishReason")
+	if !ok || len(items) == 0 {
+		t.Fatalf("clean-EOF tool stream without finishReason did not commit replay items (ok=%v)", ok)
 	}
 }
